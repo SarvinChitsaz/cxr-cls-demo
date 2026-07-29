@@ -24,6 +24,15 @@ model.load_state_dict(state_dict)
 model.to(DEVICE)
 model.eval()
 
+# Freeze everything: we never train, and this keeps autograd bookkeeping minimal.
+for p in model.parameters():
+    p.requires_grad_(False)
+# Only layer4 + fc need requires_grad so we can backprop just the last block for Grad-CAM.
+for p in model.layer4.parameters():
+    p.requires_grad_(True)
+for p in model.fc.parameters():
+    p.requires_grad_(True)
+
 # ---- Preprocessing (must match training) ----
 preprocess = transforms.Compose([
     transforms.Resize((224, 224)),
@@ -32,44 +41,17 @@ preprocess = transforms.Compose([
     transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
 ])
 
-# ---- Grad-CAM ----
-class GradCAM:
-    def __init__(self, model, target_layer):
-        self.model = model
-        self.target_layer = target_layer
-        self.gradients = None
-        self.activations = None
-        target_layer.register_forward_hook(self.save_activation)
-        target_layer.register_full_backward_hook(self.save_gradient)
 
-    def save_activation(self, module, inp, out):
-        self.activations = out
-
-    def save_gradient(self, module, grad_in, grad_out):
-        self.gradients = grad_out[0]
-
-    def generate(self, input_tensor, target_class):
-        self.model.zero_grad()
-        output = self.model(input_tensor)
-        loss = output[:, target_class]
-        loss.backward()
-
-        gradients = self.gradients[0].detach().cpu().numpy()
-        activations = self.activations[0].detach().cpu().numpy()
-        weights = np.mean(gradients, axis=(1, 2))
-
-        cam = np.zeros(activations.shape[1:], dtype=np.float32)
-        for i, w in enumerate(weights):
-            cam += w * activations[i]
-        cam = np.maximum(cam, 0)
-        cam -= cam.min()
-        if cam.max() != 0:
-            cam /= cam.max()
-        cam = cv2.resize(cam, (224, 224))
-        return cam, output
-
-
-gradcam = GradCAM(model, model.layer4[-1])
+def forward_backbone(x):
+    """conv1 through layer3 — run once with no autograd graph (cheap)."""
+    x = model.conv1(x)
+    x = model.bn1(x)
+    x = model.relu(x)
+    x = model.maxpool(x)
+    x = model.layer1(x)
+    x = model.layer2(x)
+    x = model.layer3(x)
+    return x
 
 
 def predict(image):
@@ -78,18 +60,36 @@ def predict(image):
 
     pil_img = image.convert("RGB")
     input_tensor = preprocess(pil_img).unsqueeze(0).to(DEVICE)
-    input_tensor.requires_grad_(False)
 
-    # Forward pass for prediction (no grad needed here)
+    # Stage 1: backbone (conv1..layer3) — no grad needed, this is most of the compute.
     with torch.no_grad():
-        logits = model(input_tensor)
-        probs = torch.softmax(logits, dim=1)[0].cpu().numpy()
+        feat3 = forward_backbone(input_tensor)
 
+    # Stage 2: only layer4 + avgpool + fc need gradients (for Grad-CAM), so
+    # backward only has to traverse the last block instead of the full network.
+    out4 = model.layer4(feat3)
+    pooled = model.avgpool(out4)
+    pooled = torch.flatten(pooled, 1)
+    logits = model.fc(pooled)
+
+    probs = torch.softmax(logits, dim=1)[0].detach().cpu().numpy()
     pred_idx = int(np.argmax(probs))
 
-    # Grad-CAM needs gradients, run a separate forward/backward
-    input_tensor_gc = preprocess(pil_img).unsqueeze(0).to(DEVICE)
-    cam, _ = gradcam.generate(input_tensor_gc, target_class=pred_idx)
+    loss = logits[0, pred_idx]
+    grad_out4 = torch.autograd.grad(loss, out4, retain_graph=False)[0]
+
+    activations = out4.detach().cpu().numpy()[0]
+    gradients = grad_out4.detach().cpu().numpy()[0]
+    weights = np.mean(gradients, axis=(1, 2))
+
+    cam = np.zeros(activations.shape[1:], dtype=np.float32)
+    for i, w in enumerate(weights):
+        cam += w * activations[i]
+    cam = np.maximum(cam, 0)
+    cam -= cam.min()
+    if cam.max() != 0:
+        cam /= cam.max()
+    cam = cv2.resize(cam, (224, 224))
 
     # Build overlay
     img_np = np.array(pil_img.resize((224, 224))).astype(np.float32) / 255.0
